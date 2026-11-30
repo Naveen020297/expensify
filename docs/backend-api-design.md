@@ -1,1 +1,596 @@
-# Backend API & Data Model Design\n\n> This file documents the backend contracts for the Expensify app.  \n> The React Native frontend calls these REST endpoints. Implementation can be Node/Express or any other stack.\n\n---\n\n## Data model\n\n### Users\n\n```ts\nUser {\n  id: string;\n  email: string;\n  passwordHash: string;\n  name: string;\n  createdAt: string; // ISO datetime\n}\n```\n\n### Categories (with icon handling)\n\n```ts\nCategory {\n  id: string;\n  type: 'PERSONAL' | 'SHARED';\n  name: string;              // e.g. \"Vegetables\", \"Tomato\", \"Lift\"\n  parentId?: string;         // for subcategories\n  isCustom: boolean;\n  createdBy?: string;        // userId for custom categories\n  createdAt: string;\n\n  iconType: 'IMAGE' | 'LETTER';\n  iconImageUrl?: string;     // set when iconType === 'IMAGE'\n  iconLetter?: string;       // set when iconType === 'LETTER'\n}\n```\n\n**Icon rules**\n\n- Built-in categories can be configured as `iconType: 'IMAGE'` with `iconImageUrl`.\n- Custom categories:\n  - For now, created as:\n    - `iconType: 'LETTER'`\n    - `iconLetter = first uppercase letter of name` (e.g. `\"Tomato\"` → `\"T\"`).\n- Frontend renders:\n  - If `iconType === 'IMAGE' && iconImageUrl` → show image.\n  - Else → circular badge with `iconLetter` (or first letter of `name` if missing).\n  - The **full category `name` is always shown under the icon**.\n\n### Groups & member overrides (shared)\n\n```ts\nGroupMember {\n  userId: string;\n  isActive: boolean;        // global active flag\n}\n\nGroup {\n  id: string;\n  name: string;             // e.g. \"Apartment 301\"\n  ownerId: string;          // userId\n  members: GroupMember[];\n  createdAt: string;\n}\n```\n\nOptional per‑month member overrides:\n\n```ts\nGroupMemberOverride {\n  id: string;\n  groupId: string;\n  userId: string;\n  month: string;    // \"YYYY-MM\"\n  isActive: boolean;\n}\n```\n\n### Expenses\n\n```ts\nQuantityUnit = 'kg' | 'g' | 'l' | 'ml' | 'piece' | 'pack' | 'hour' | 'km' | 'month';\nCurrencyCode = 'INR' | 'USD' | 'EUR'; // extend as needed\n\nExpenseBase {\n  id: string;\n  categoryId: string;     // leaf category (e.g. \"Tomato\")\n  label: string;          // human label, usually category name\n  quantity: number;\n  quantityUnit: QuantityUnit;\n  pricePerUnit: number;\n  currency: CurrencyCode;\n  totalAmount: number;    // derived = quantity * pricePerUnit\n  notes?: string;\n  expenseDate: string;    // ISO date \"YYYY-MM-DD\"\n  createdAt: string;      // ISO datetime\n  updatedAt?: string;\n  createdBy: string;      // userId\n}\n```\n\nPersonal:\n\n```ts\nPersonalExpense extends ExpenseBase {\n  type: 'PERSONAL';\n}\n```\n\nShared:\n\n```ts\nSharedExpenseSplit {\n  memberUserId: string;\n  shareAmount: number;\n  included: boolean;      // false if excluded for this particular expense\n}\n\nSharedExpense extends ExpenseBase {\n  type: 'SHARED';\n  groupId: string;\n  splits: SharedExpenseSplit[];\n}\n```\n\n### JSON persistence (for now)\n\n- `data/users.json`: `User[]`\n- `data/categories.json`: `Category[]`\n- `data/groups.json`: `Group[]`\n- `data/group_member_overrides.json`: `GroupMemberOverride[]`\n- `data/expenses.json`: `(PersonalExpense | SharedExpense)[]`\n\n---\n\n## REST endpoints\n\n### Auth\n\n#### POST `/auth/signup`\n\n**Body**\n\n```json\n{\n  \"email\": \"user@example.com\",\n  \"password\": \"PlainTextForNow\",\n  \"name\": \"John Doe\"\n}\n```\n\n**Response 201**\n\n```json\n{\n  \"user\": {\n    \"id\": \"u_123\",\n    \"email\": \"user@example.com\",\n    \"name\": \"John Doe\",\n    \"createdAt\": \"2026-02-13T10:00:00.000Z\"\n  },\n  \"token\": \"jwt-token\"\n}\n```\n\n---\n\n#### POST `/auth/login`\n\n**Body**\n\n```json\n{\n  \"identifier\": \"user@example.com\",\n  \"password\": \"PlainTextForNow\"\n}\n```\n\n**Response 200**\n\n```json\n{\n  \"user\": {\n    \"id\": \"u_123\",\n    \"email\": \"user@example.com\",\n    \"username\": \"johndoe\",\n    \"name\": \"John Doe\"\n  },\n  \"token\": \"jwt-token\"\n}\n```\n\n---\n\n### Auth — ST-003-01: Login and JWT session issuance\n\n> Implements E-003 (auth, RBAC and core API contract) for the Utility Portal / Crew portal personas. Authenticates portal users and issues a short-lived token so every subsequent request carries a verified identity.\n\n#### POST `/api/v1/auth/login`\n\n**Body**\n\n```json\n{\n  \"email\": \"user@example.com\",\n  \"password\": \"PlainTextForNow\"\n}\n```\n\n**Response 200**\n\n- `accessToken`: JWT, `exp` claim set to **8 hours** from issuance.\n- `Set-Cookie` response header on the session cookie: `HttpOnly`, `Secure`, `SameSite=Strict`.\n\n```json\n{\n  \"accessToken\": \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...\",\n  \"tokenType\": \"Bearer\",\n  \"expiresIn\": 28800,\n  \"user\": {\n    \"id\": \"u_123\",\n    \"email\": \"user@example.com\",\n    \"name\": \"John Doe\",\n    \"role\": \"CREW\"\n  }\n}\n```\n\nResponse headers:\n\n```\nSet-Cookie: session=<accessToken>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800\n```\n\n**Response 401 — invalid credentials**\n\nReturned for both a wrong password and an unknown email, with identical status, body shape and timing-safe comparison so the response carries **no account-existence hint**.\n\n`Content-Type: application/problem+json`\n\n```json\n{\n  \"type\": \"/problems/invalid-credentials\",\n  \"title\": \"Invalid credentials\",\n  \"status\": 401,\n  \"detail\": \"The email or password is incorrect.\"\n}\n```\n\nRules:\n\n- Given a valid email and password, When `POST /api/v1/auth/login` is called, Then the response is `200` with `accessToken` (JWT, `exp` 8h) and `Set-Cookie` `HttpOnly`, `Secure`, `SameSite=Strict`.\n- Given a wrong password, When the endpoint is called, Then the response is `401` `problem+json` with `type` `/problems/invalid-credentials` and no account-existence hint (same response for unknown email vs. wrong password).\n\n---\n\n### Personal expenses\n\n#### GET `/expenses/personal`\n\nQuery params:\n\n- `fromDate`, `toDate` (ISO dates) or `month` (e.g. `\"2026-02\"`)\n- `categoryId` (optional)\n- `page` (default `1`)\n- `pageSize` (default `20`)\n\n**Response 200**\n\n```json\n{\n  \"items\": [/* PersonalExpense[] */],\n  \"pagination\": {\n    \"page\": 1,\n    \"pageSize\": 20,\n    \"totalItems\": 120,\n    \"totalPages\": 6\n  },\n  \"filters\": {\n    \"fromDate\": \"2026-02-01\",\n    \"toDate\": \"2026-02-28\",\n    \"categoryId\": null,\n    \"month\": \"2026-02\"\n  }\n}\n```\n\n---\n\n### Shared expenses\n\n#### POST `/expenses/shared`\n\n**Body**\n\n```json\n{\n  \"groupId\": \"g_1\",\n  \"categoryId\": \"cat_lift\",\n  \"label\": \"Lift maintenance\",\n  \"quantity\": 1,\n  \"quantityUnit\": \"month\",\n  \"pricePerUnit\": 3000,\n  \"currency\": \"INR\",\n  \"expenseDate\": \"2026-02-10\",\n  \"notes\": \"Monthly lift bill\",\n\n  \"includedMemberIds\": [\"u_1\", \"u_2\"],\n  \"splitMode\": \"EQUAL\"\n}\n```\n\nBackend:\n\n- Loads group and (optionally) per‑month overrides.\n- Determines which members are active and included.\n- Computes:\n  - `totalAmount = quantity * pricePerUnit`.\n  - `shareAmount = totalAmount / includedMembers.length`.\n- Builds `splits[]`.\n\n**Response 201**\n\n```json\n{\n  \"id\": \"exp_sh_1\",\n  \"type\": \"SHARED\",\n  \"groupId\": \"g_1\",\n  \"categoryId\": \"cat_lift\",\n  \"label\": \"Lift maintenance\",\n  \"quantity\": 1,\n  \"quantityUnit\": \"month\",\n  \"pricePerUnit\": 3000,\n  \"currency\": \"INR\",\n  \"totalAmount\": 3000,\n  \"expenseDate\": \"2026-02-10\",\n  \"notes\": \"Monthly lift bill\",\n  \"createdBy\": \"u_1\",\n  \"createdAt\": \"2026-02-13T11:00:00.000Z\",\n  \"splits\": [\n    { \"memberUserId\": \"u_1\", \"shareAmount\": 1500, \"included\": true },\n    { \"memberUserId\": \"u_2\", \"shareAmount\": 1500, \"included\": true },\n    { \"memberUserId\": \"u_3\", \"shareAmount\": 0, \"included\": false }\n  ]\n}\n```\n\n#### GET `/expenses/shared`\n\nQuery params:\n\n- `groupId` (required)\n- `fromDate`, `toDate` or `month`\n- `memberId` (optional)\n- `page`, `pageSize`\n\n**Response 200**\n\n```json\n{\n  \"items\": [/* SharedExpense[] */],\n  \"pagination\": {\n    \"page\": 1,\n    \"pageSize\": 20,\n    \"totalItems\": 40,\n    \"totalPages\": 2\n  },\n  \"filters\": {\n    \"groupId\": \"g_1\",\n    \"fromDate\": \"2026-02-01\",\n    \"toDate\": \"2026-02-28\",\n    \"month\": \"2026-02\",\n    \"memberId\": null\n  }\n}\n```\n\n---\n\n### Reports & PDFs\n\n#### GET `/reports/personal/summary`\n\nQuery:\n\n- `userId` (optional if derived from auth)\n- `fromDate`, `toDate` or `month`\n\n**Response 200**\n\n```json\n{\n  \"period\": { \"from\": \"2026-02-01\", \"to\": \"2026-02-28\" },\n  \"totalAmount\": 12000,\n  \"currency\": \"INR\",\n  \"byCategory\": [\n    { \"categoryId\": \
+# Backend API & Data Model Design
+
+> This file documents the backend contracts for the Expensify app.  
+> The React Native frontend calls these REST endpoints. Implementation can be Node/Express or any other stack.
+
+---
+
+## Data model
+
+### Users
+
+```ts
+User {
+  id: string;
+  email: string;
+  passwordHash: string;
+  name: string;
+  createdAt: string; // ISO datetime
+}
+```
+
+### Categories (with icon handling)
+
+```ts
+Category {
+  id: string;
+  type: 'PERSONAL' | 'SHARED';
+  name: string;              // e.g. "Vegetables", "Tomato", "Lift"
+  parentId?: string;         // for subcategories
+  isCustom: boolean;
+  createdBy?: string;        // userId for custom categories
+  createdAt: string;
+
+  iconType: 'IMAGE' | 'LETTER';
+  iconImageUrl?: string;     // set when iconType === 'IMAGE'
+  iconLetter?: string;       // set when iconType === 'LETTER'
+}
+```
+
+**Icon rules**
+
+- Built-in categories can be configured as `iconType: 'IMAGE'` with `iconImageUrl`.
+- Custom categories:
+  - For now, created as:
+    - `iconType: 'LETTER'`
+    - `iconLetter = first uppercase letter of name` (e.g. `"Tomato"` → `"T"`).
+- Frontend renders:
+  - If `iconType === 'IMAGE' && iconImageUrl` → show image.
+  - Else → circular badge with `iconLetter` (or first letter of `name` if missing).
+  - The **full category `name` is always shown under the icon**.
+
+### Groups & member overrides (shared)
+
+```ts
+GroupMember {
+  userId: string;
+  isActive: boolean;        // global active flag
+}
+
+Group {
+  id: string;
+  name: string;             // e.g. "Apartment 301"
+  ownerId: string;          // userId
+  members: GroupMember[];
+  createdAt: string;
+}
+```
+
+Optional per‑month member overrides:
+
+```ts
+GroupMemberOverride {
+  id: string;
+  groupId: string;
+  userId: string;
+  month: string;    // "YYYY-MM"
+  isActive: boolean;
+}
+```
+
+### Expenses
+
+```ts
+QuantityUnit = 'kg' | 'g' | 'l' | 'ml' | 'piece' | 'pack' | 'hour' | 'km' | 'month';
+CurrencyCode = 'INR' | 'USD' | 'EUR'; // extend as needed
+
+ExpenseBase {
+  id: string;
+  categoryId: string;     // leaf category (e.g. "Tomato")
+  label: string;          // human label, usually category name
+  quantity: number;
+  quantityUnit: QuantityUnit;
+  pricePerUnit: number;
+  currency: CurrencyCode;
+  totalAmount: number;    // derived = quantity * pricePerUnit
+  notes?: string;
+  expenseDate: string;    // ISO date "YYYY-MM-DD"
+  createdAt: string;      // ISO datetime
+  updatedAt?: string;
+  createdBy: string;      // userId
+}
+```
+
+Personal:
+
+```ts
+PersonalExpense extends ExpenseBase {
+  type: 'PERSONAL';
+}
+```
+
+Shared:
+
+```ts
+SharedExpenseSplit {
+  memberUserId: string;
+  shareAmount: number;
+  included: boolean;      // false if excluded for this particular expense
+}
+
+SharedExpense extends ExpenseBase {
+  type: 'SHARED';
+  groupId: string;
+  splits: SharedExpenseSplit[];
+}
+```
+
+### JSON persistence (for now)
+
+- `data/users.json`: `User[]`
+- `data/categories.json`: `Category[]`
+- `data/groups.json`: `Group[]`
+- `data/group_member_overrides.json`: `GroupMemberOverride[]`
+- `data/expenses.json`: `(PersonalExpense | SharedExpense)[]`
+
+---
+
+## REST endpoints
+
+### Auth
+
+#### POST `/auth/signup`
+
+**Body**
+
+```json
+{
+  "email": "user@example.com",
+  "password": "PlainTextForNow",
+  "name": "John Doe"
+}
+```
+
+**Response 201**
+
+```json
+{
+  "user": {
+    "id": "u_123",
+    "email": "user@example.com",
+    "name": "John Doe",
+    "createdAt": "2026-02-13T10:00:00.000Z"
+  },
+  "token": "jwt-token"
+}
+```
+
+---
+
+#### POST `/auth/login`
+
+**Body**
+
+```json
+{
+  "email": "user@example.com",
+  "password": "PlainTextForNow"
+}
+```
+
+**Response 200**
+
+```json
+{
+  "user": {
+    "id": "u_123",
+    "email": "user@example.com",
+    "name": "John Doe"
+  },
+  "token": "jwt-token"
+}
+```
+
+---
+
+### Categories
+
+#### GET `/categories`
+
+Query params:
+
+- `type`: `PERSONAL` | `SHARED` (optional)
+- `parentId`: parent category id (optional)
+
+**Response 200**
+
+```json
+{
+  "items": [
+    {
+      "id": "cat_veg",
+      "type": "PERSONAL",
+      "name": "Vegetables",
+      "parentId": null,
+      "isCustom": false,
+      "createdBy": null,
+      "createdAt": "2026-02-10T09:00:00.000Z",
+      "iconType": "IMAGE",
+      "iconImageUrl": "https://cdn.example.com/icons/vegetables.png",
+      "iconLetter": null
+    },
+    {
+      "id": "cat_tomato",
+      "type": "PERSONAL",
+      "name": "Tomato",
+      "parentId": "cat_veg",
+      "isCustom": true,
+      "createdBy": "u_123",
+      "createdAt": "2026-02-11T09:00:00.000Z",
+      "iconType": "LETTER",
+      "iconImageUrl": null,
+      "iconLetter": "T"
+    }
+  ]
+}
+```
+
+#### POST `/categories`
+
+Used for custom categories and subcategories.
+
+**Body**
+
+```json
+{
+  "type": "PERSONAL",
+  "name": "Tomato",
+  "parentId": "cat_veg"
+}
+```
+
+Backend sets:
+
+- `isCustom = true`
+- `createdBy = currentUser.id`
+- `createdAt = now`
+- `iconType = 'LETTER'`
+- `iconLetter = first uppercase letter of name`
+
+**Response 201**
+
+```json
+{
+  "id": "cat_tomato",
+  "type": "PERSONAL",
+  "name": "Tomato",
+  "parentId": "cat_veg",
+  "isCustom": true,
+  "createdBy": "u_123",
+  "createdAt": "2026-02-13T10:00:00.000Z",
+  "iconType": "LETTER",
+  "iconImageUrl": null,
+  "iconLetter": "T"
+}
+```
+
+---
+
+### Users (for member selection)
+
+#### GET `/users`
+
+**Response 200**
+
+```json
+{
+  "items": [
+    { "id": "u_1", "email": "a@example.com", "name": "Alice" },
+    { "id": "u_2", "email": "b@example.com", "name": "Bob" }
+  ]
+}
+```
+
+---
+
+### Groups (shared homes)
+
+#### POST `/groups`
+
+**Body**
+
+```json
+{
+  "name": "Apartment 301",
+  "memberIds": ["u_1", "u_2", "u_3"]
+}
+```
+
+**Response 201**
+
+```json
+{
+  "id": "g_1",
+  "name": "Apartment 301",
+  "ownerId": "u_1",
+  "members": [
+    { "userId": "u_1", "isActive": true },
+    { "userId": "u_2", "isActive": true },
+    { "userId": "u_3", "isActive": true }
+  ],
+  "createdAt": "2026-02-13T10:00:00.000Z"
+}
+```
+
+#### GET `/groups`
+
+Query:
+
+- `ownerId` (optional)
+
+**Response**
+
+```json
+{
+  "items": [/* Group[] */]
+}
+```
+
+#### PATCH `/groups/:id/members` (optional)
+
+Global membership flags:
+
+```json
+{
+  "members": [
+    { "userId": "u_1", "isActive": true },
+    { "userId": "u_2", "isActive": false }
+  ]
+}
+```
+
+Or per‑month overrides:
+
+```json
+{
+  "overrides": [
+    {
+      "userId": "u_2",
+      "month": "2026-02",
+      "isActive": false
+    }
+  ]
+}
+```
+
+---
+
+### Personal expenses
+
+#### POST `/expenses/personal`
+
+**Body**
+
+```json
+{
+  "categoryId": "cat_tomato",
+  "label": "Tomatoes",
+  "quantity": 2,
+  "quantityUnit": "kg",
+  "pricePerUnit": 30,
+  "currency": "INR",
+  "expenseDate": "2026-02-13",
+  "notes": "From local market"
+}
+```
+
+Backend:
+
+- Validates category type is `PERSONAL`.
+- Computes `totalAmount = quantity * pricePerUnit`.
+- Adds `type = 'PERSONAL'`, ids and timestamps.
+
+**Response 201**
+
+```json
+{
+  "id": "exp_123",
+  "type": "PERSONAL",
+  "categoryId": "cat_tomato",
+  "label": "Tomatoes",
+  "quantity": 2,
+  "quantityUnit": "kg",
+  "pricePerUnit": 30,
+  "currency": "INR",
+  "totalAmount": 60,
+  "expenseDate": "2026-02-13",
+  "notes": "From local market",
+  "createdBy": "u_123",
+  "createdAt": "2026-02-13T10:05:00.000Z"
+}
+```
+
+#### GET `/expenses/personal`
+
+Query params:
+
+- `fromDate`, `toDate` (ISO dates) or `month` (e.g. `"2026-02"`)
+- `categoryId` (optional)
+- `page` (default `1`)
+- `pageSize` (default `20`)
+
+**Response 200**
+
+```json
+{
+  "items": [/* PersonalExpense[] */],
+  "pagination": {
+    "page": 1,
+    "pageSize": 20,
+    "totalItems": 120,
+    "totalPages": 6
+  },
+  "filters": {
+    "fromDate": "2026-02-01",
+    "toDate": "2026-02-28",
+    "categoryId": null,
+    "month": "2026-02"
+  }
+}
+```
+
+---
+
+### Shared expenses
+
+#### POST `/expenses/shared`
+
+**Body**
+
+```json
+{
+  "groupId": "g_1",
+  "categoryId": "cat_lift",
+  "label": "Lift maintenance",
+  "quantity": 1,
+  "quantityUnit": "month",
+  "pricePerUnit": 3000,
+  "currency": "INR",
+  "expenseDate": "2026-02-10",
+  "notes": "Monthly lift bill",
+
+  "includedMemberIds": ["u_1", "u_2"],
+  "splitMode": "EQUAL"
+}
+```
+
+Backend:
+
+- Loads group and (optionally) per‑month overrides.
+- Determines which members are active and included.
+- Computes:
+  - `totalAmount = quantity * pricePerUnit`.
+  - `shareAmount = totalAmount / includedMembers.length`.
+- Builds `splits[]`.
+
+**Response 201**
+
+```json
+{
+  "id": "exp_sh_1",
+  "type": "SHARED",
+  "groupId": "g_1",
+  "categoryId": "cat_lift",
+  "label": "Lift maintenance",
+  "quantity": 1,
+  "quantityUnit": "month",
+  "pricePerUnit": 3000,
+  "currency": "INR",
+  "totalAmount": 3000,
+  "expenseDate": "2026-02-10",
+  "notes": "Monthly lift bill",
+  "createdBy": "u_1",
+  "createdAt": "2026-02-13T11:00:00.000Z",
+  "splits": [
+    { "memberUserId": "u_1", "shareAmount": 1500, "included": true },
+    { "memberUserId": "u_2", "shareAmount": 1500, "included": true },
+    { "memberUserId": "u_3", "shareAmount": 0, "included": false }
+  ]
+}
+```
+
+#### GET `/expenses/shared`
+
+Query params:
+
+- `groupId` (required)
+- `fromDate`, `toDate` or `month`
+- `memberId` (optional)
+- `page`, `pageSize`
+
+**Response 200**
+
+```json
+{
+  "items": [/* SharedExpense[] */],
+  "pagination": {
+    "page": 1,
+    "pageSize": 20,
+    "totalItems": 40,
+    "totalPages": 2
+  },
+  "filters": {
+    "groupId": "g_1",
+    "fromDate": "2026-02-01",
+    "toDate": "2026-02-28",
+    "month": "2026-02",
+    "memberId": null
+  }
+}
+```
+
+---
+
+### Reports & PDFs
+
+#### GET `/reports/personal/summary`
+
+Query:
+
+- `userId` (optional if derived from auth)
+- `fromDate`, `toDate` or `month`
+
+**Response 200**
+
+```json
+{
+  "period": { "from": "2026-02-01", "to": "2026-02-28" },
+  "totalAmount": 12000,
+  "currency": "INR",
+  "byCategory": [
+    { "categoryId": "cat_veg", "categoryName": "Vegetables", "totalAmount": 3000 },
+    { "categoryId": "cat_elec", "categoryName": "Electricity", "totalAmount": 2000 }
+  ]
+}
+```
+
+#### GET `/reports/personal/pdf`
+
+- Same query as summary.
+- Responds with `Content-Type: application/pdf` and binary content.
+
+---
+
+#### GET `/reports/shared/summary`
+
+Query:
+
+- `groupId` (required)
+- `fromDate`, `toDate` or `month`
+
+**Response 200**
+
+```json
+{
+  "groupId": "g_1",
+  "period": { "from": "2026-02-01", "to": "2026-02-28" },
+  "groupTotal": 9000,
+  "currency": "INR",
+  "perMemberTotals": [
+    { "userId": "u_1", "name": "Alice", "totalShare": 3000 },
+    { "userId": "u_2", "name": "Bob", "totalShare": 3000 },
+    { "userId": "u_3", "name": "Charlie", "totalShare": 3000 }
+  ],
+  "netBalances": [
+    { "userId": "u_1", "net": -1000 },
+    { "userId": "u_2", "net": 500 },
+    { "userId": "u_3", "net": 500 }
+  ]
+}
+```
+
+#### GET `/reports/shared/pdf`
+
+- Same query as shared summary.
+- Responds with `Content-Type: application/pdf` and binary content.
+

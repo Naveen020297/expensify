@@ -9,7 +9,6 @@ export const apiClient = axios.create({
     headers: {
         'Content-Type': 'application/json',
     },
-    withCredentials: true,
 });
 
 const STORAGE_KEY = 'expensify_auth';
@@ -37,74 +36,4 @@ export function formatApiError(error: unknown): string {
         return error.response?.data?.message ?? error.message;
     }
     return 'Unknown API error';
-}
-
-// --- problem+json support (RFC 7807) ---
-
-export interface ProblemJson {
-    type?: string;
-    title?: string;
-    status?: number;
-    detail?: string;
-    [key: string]: unknown;
-}
-
-export class ApiProblemError extends Error {
-    status?: number;
-    problemType?: string;
-    problem?: ProblemJson;
-
-    constructor(problem: ProblemJson | undefined, status?: number, fallbackMessage?: string) {
-        super(problem?.title || problem?.detail || fallbackMessage || 'Request failed');
-        this.name = 'ApiProblemError';
-        this.status = status;
-        this.problemType = problem?.type;
-        this.problem = problem;
-    }
-}
-
-export function parseProblemJson(error: unknown): ApiProblemError {
-    if (axios.isAxiosError(error)) {
-        const status = error.response?.status;
-        const data = error.response?.data;
-        const isProblem =
-            data &&
-            typeof data === 'object' &&
-            (data.type || data.title || data.status || data.detail);
-        if (isProblem) {
-            return new ApiProblemError(data as ProblemJson, status, error.message);
-        }
-        return new ApiProblemError(undefined, status, error.message);
-    }
-    return new ApiProblemError(undefined, undefined, 'Unknown API error');
-}
-
-// --- low-level helpers ---
-
-export async function post<T = any>(url: string, body?: unknown, config?: Record<string, unknown>): Promise<T> {
-    try {
-        const response = await apiClient.post(url, body, { withCredentials: true, ...config });
-        return response.data as T;
-    } catch (error) {
-        throw parseProblemJson(error);
-    }
-}
-
-export interface LoginResult {
-    accessToken: string;
-    [key: string]: unknown;
-}
-
-export async function login(email: string, password: string): Promise<LoginResult> {
-    try {
-        const data = await post<LoginResult>('/api/v1/auth/login', { email, password });
-        return data;
-    } catch (error) {
-        // Surface a 401 problem+json (invalid-credentials) distinctly, without
-        // leaking account-existence information beyond what the server provides.
-        if (error instanceof ApiProblemError && error.status === 401) {
-            throw error;
-        }
-        throw error;
-    }
 }
