@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
+import { apiClient } from '@src/services/apiClient';
 
 interface User {
   id: string;
@@ -13,18 +14,25 @@ interface AuthState {
   token: string | null;
   hasHydrated: boolean;
   isAuthenticated: boolean;
+  loading: boolean;
+  error: string | null;
   setAuth: (payload: { user: User; token: string }) => Promise<void>;
   logout: () => Promise<void>;
   hydrate: () => Promise<void>;
+  login: (identifier: string, password: string) => Promise<void>;
 }
 
 const STORAGE_KEY = 'expensify_auth';
+
+const INVALID_CREDENTIALS_MESSAGE = 'Invalid email or password';
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   token: null,
   hasHydrated: false,
   isAuthenticated: false,
+  loading: false,
+  error: null,
 
   setAuth: async ({ user, token }) => {
     set({ user, token, isAuthenticated: true });
@@ -53,6 +61,36 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     } catch {
       set({ hasHydrated: true });
     }
+  },
+
+  // ST-003-01: wire login to backend /auth/login, issue short-lived JWT session,
+  // store accessToken (never the password), and surface a generic invalid-credentials
+  // error without hinting at account existence.
+  login: async (identifier: string, password: string) => {
+    set({ loading: true, error: null });
+    try {
+      const response = await apiClient.post('/auth/login', { identifier, password });
+      const data = response.data || {};
+      const user = data.user;
+      const token = data.accessToken || data.token;
+
+      await get().setAuth({ user, token });
+      set({ loading: false, error: null });
+    } catch (err: any) {
+      const status = err?.response?.status;
+      const problemType = err?.response?.data?.type;
+      let message = INVALID_CREDENTIALS_MESSAGE;
+
+      if (status === 401 || problemType === '/problems/invalid-credentials') {
+        // Never expose whether the account exists or which field was wrong.
+        message = INVALID_CREDENTIALS_MESSAGE;
+      } else {
+        message = err?.response?.data?.message || err?.message || 'Login failed';
+      }
+
+      set({ loading: false, error: message, isAuthenticated: false, user: null, token: null });
+      throw new Error(message);
+    }
   }
 }));
 
@@ -63,4 +101,3 @@ export function isSessionExpired(issuedAtMs: number, ttlMs: number): boolean {
 function buildStorageKey(suffix: string): string {
   return `${STORAGE_KEY}_${suffix}`;
 }
-
